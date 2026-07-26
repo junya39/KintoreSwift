@@ -131,6 +131,17 @@ struct AuthAPIClient {
         )
     }
 
+    /// アカウントを削除する。削除対象はトークンの持ち主本人だけで、サーバーは204を返す。
+    /// 成功したときだけローカルの認証情報を消すこと（呼び出し側の責務）。
+    func deleteAccount(token: String) async throws {
+        _ = try await request(
+            path: "/api/auth/me/",
+            method: "DELETE",
+            token: token,
+            decode: EmptyResponse.self
+        )
+    }
+
     private struct EmptyResponse: Decodable {}
 
     private func request<T: Decodable>(

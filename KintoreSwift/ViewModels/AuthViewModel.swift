@@ -9,6 +9,8 @@ final class AuthViewModel: ObservableObject {
     @Published private(set) var isAuthenticated = false
     @Published private(set) var currentUser: AuthUser?
     @Published private(set) var isLoading = false
+    /// アカウント削除の実行中。削除ボタンの連打防止と実行中表示に使う
+    @Published private(set) var isDeletingAccount = false
     @Published var errorMessage: String?
 
     private let api: AuthAPIClient
@@ -124,6 +126,52 @@ final class AuthViewModel: ObservableObject {
         isAuthenticated = false
         currentUser = nil
         errorMessage = nil
+    }
+
+    /// アカウントを完全に削除する。サーバー側の削除が成功したときだけ
+    /// ローカルの認証情報を消す（通信失敗でログインだけ失う事故を防ぐ）。
+    func deleteAccount() async -> Bool {
+        // 連打で複数回DELETEが飛ぶのを防ぐ
+        guard isDeletingAccount == false else { return false }
+
+        guard let token = tokenStore.load() else {
+            // トークンが無いのにログイン中扱いになっている場合は未ログインへ戻す
+            invalidateSession(message: "ログインの有効期限が切れました。もう一度ログインしてください。")
+            return false
+        }
+
+        isDeletingAccount = true
+        errorMessage = nil
+        defer { isDeletingAccount = false }
+
+        do {
+            try await api.deleteAccount(token: token)
+        } catch {
+            if Self.isUnauthorized(error) {
+                // トークンが既に無効。ローカルを未ログインへ戻してログイン画面へ誘導する
+                invalidateSession(message: "ログインの有効期限が切れました。もう一度ログインしてください。")
+            } else {
+                // 削除できていないので認証情報はそのまま残す
+                errorMessage = "アカウントを削除できませんでした。\n" + Self.userMessage(for: error)
+            }
+            return false
+        }
+
+        tokenStore.delete()
+        isAuthenticated = false
+        currentUser = nil
+        errorMessage = nil
+        return true
+    }
+
+    private static func isUnauthorized(_ error: Error) -> Bool {
+        if case AuthAPIClient.APIError.server(let code, _) = error {
+            return code == "UNAUTHORIZED"
+        }
+        if case AuthAPIClient.APIError.badStatusCode(let statusCode) = error {
+            return statusCode == 401
+        }
+        return false
     }
 
     private func authenticate(_ operation: @escaping () async throws -> AuthResponse) async -> Bool {

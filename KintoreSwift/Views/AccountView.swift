@@ -22,6 +22,10 @@ struct AccountView: View {
     @State private var passwordConfirm = ""
     @State private var resetCode = ""
     @State private var infoMessage: String?
+    /// アカウント削除の一段階目（誤タップ防止）
+    @State private var showDeleteConfirmation = false
+    /// アカウント削除の二段階目（最終確認）
+    @State private var showFinalDeleteConfirmation = false
 
     var body: some View {
         NavigationStack {
@@ -55,6 +59,29 @@ struct AccountView: View {
             if isAuthenticated {
                 dismiss()
             }
+        }
+        .confirmationDialog(
+            "アカウントを削除しますか？",
+            isPresented: $showDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("アカウントを削除", role: .destructive) {
+                showFinalDeleteConfirmation = true
+            }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text(
+                "アカウントとAI分析の利用情報が削除されます。この操作は取り消せません。\n"
+                + "端末に保存した筋トレ記録は削除されません。"
+            )
+        }
+        .alert("本当に削除しますか？", isPresented: $showFinalDeleteConfirmation) {
+            Button("削除する", role: .destructive) {
+                deleteAccount()
+            }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("削除するとこのアカウントには戻れません。同じメールアドレスで新しく登録し直すことはできます。")
         }
     }
 
@@ -114,7 +141,87 @@ struct AccountView: View {
                 )
             }
             .buttonStyle(.plain)
-            .disabled(authVM.isLoading)
+            .disabled(isAccountBusy)
+
+            if let errorMessage = authVM.errorMessage {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(.orange)
+
+                    Text(errorMessage)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.white.opacity(0.8))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            deleteAccountSection
+        }
+    }
+
+    /// 退会導線。ログアウトと取り違えないよう、区切りを置いて破壊的操作として見せる
+    private var deleteAccountSection: some View {
+        VStack(spacing: 8) {
+            Divider()
+                .overlay(Color.white.opacity(0.12))
+                .padding(.vertical, 6)
+
+            Button {
+                authVM.errorMessage = nil
+                showDeleteConfirmation = true
+            } label: {
+                HStack(spacing: 8) {
+                    if authVM.isDeletingAccount {
+                        ProgressView()
+                            .tint(.red)
+                    } else {
+                        Image(systemName: "trash")
+                            .font(.subheadline.weight(.heavy))
+                    }
+                    Text(authVM.isDeletingAccount ? "削除しています…" : "アカウントを削除")
+                        .font(.subheadline.weight(.heavy))
+                }
+                .foregroundColor(.red.opacity(0.9))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(Color.red.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(Color.red.opacity(0.35), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(isAccountBusy)
+
+            Text("アカウントとAI分析の利用情報が削除されます。取り消せません。")
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(.white.opacity(0.45))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// ログアウト中・削除中はどちらのボタンも押せないようにする
+    private var isAccountBusy: Bool {
+        authVM.isLoading || authVM.isDeletingAccount
+    }
+
+    private func deleteAccount() {
+        Task {
+            if await authVM.deleteAccount() {
+                // 削除成功でログイン画面へ戻る。入力欄は前のアカウントの情報を残さない
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    mode = .login
+                    email = ""
+                    password = ""
+                    passwordConfirm = ""
+                    resetCode = ""
+                    infoMessage = "アカウントを削除しました。"
+                }
+            }
         }
     }
 
