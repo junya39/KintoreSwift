@@ -21,6 +21,8 @@ final class DatabaseManager {
         Set(defaultExerciseCatalog.flatMap { $0.names })
     }
 
+    /// 旧バージョンで既定種目として配っていた種目名。
+    /// 既定種目から外したときの後片付け（一度きり）にだけ使う。
     private let legacyDefaultExerciseNames: Set<String> = [
         "ペクトラル",
         "インクラインダンベルプレス",
@@ -35,9 +37,31 @@ final class DatabaseManager {
         "ワンハンドオーバーエクステンション"
     ]
 
-    private init() {
-        openDatabase()
+    /// 一度だけ実行するマイグレーションの適用済みフラグを表すキー
+    private enum MigrationKey {
+        static let legacyDefaultExerciseCleanup = "legacy_default_exercise_cleanup_v1"
+    }
+
+    private static func defaultDatabaseURL() -> URL {
+        try! FileManager.default
+            .url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("kintore.db")
+    }
+
+    private convenience init() {
+        self.init(databaseURL: DatabaseManager.defaultDatabaseURL())
+    }
+
+    /// テストから任意のDBファイルを指定して起動時処理を再現するための初期化。
+    init(databaseURL: URL) {
+        openDatabase(at: databaseURL)
         createTables()
+    }
+
+    deinit {
+        if db != nil {
+            sqlite3_close(db)
+        }
     }
 
     // MARK: - Formatters
@@ -63,11 +87,7 @@ final class DatabaseManager {
     }
 
     // MARK: - DBを開く
-    private func openDatabase() {
-        let fileURL = try! FileManager.default
-            .url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appendingPathComponent("kintore.db")
-
+    private func openDatabase(at fileURL: URL) {
         if sqlite3_open(fileURL.path, &db) != SQLITE_OK {
             print("❌ データベースを開けません")
         } else {
@@ -104,9 +124,10 @@ final class DatabaseManager {
         // 既存DBに side カラムがなければ追加
         migrateSideColumnIfNeeded()
 
+        createSchemaMetaTableIfNeeded()
         createExerciseTableIfNeeded()
         createDeletedExerciseTableIfNeeded()
-        migrateDefaultExercisesIfNeeded()
+        syncDefaultExercises()
         createUserStatusTableIfNeeded()
     }
 
@@ -139,6 +160,50 @@ final class DatabaseManager {
                 print("❌ side カラム追加に失敗しました")
             }
         }
+    }
+
+    // MARK: - マイグレーション管理
+    /// 一度だけ実行したいマイグレーションの適用状況を持つテーブル
+    private func createSchemaMetaTableIfNeeded() {
+        guard db != nil else { return }
+
+        let query = """
+        CREATE TABLE IF NOT EXISTS schema_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        """
+        if sqlite3_exec(db, query, nil, nil, nil) != SQLITE_OK {
+            print("❌ schema_meta テーブル作成失敗")
+        } else {
+            print("✅ schema_meta テーブル確認完了")
+        }
+    }
+
+    private func isMigrationApplied(_ key: String) -> Bool {
+        let query = "SELECT 1 FROM schema_meta WHERE key = ? LIMIT 1;"
+        var stmt: OpaquePointer?
+        var applied = false
+
+        if sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, (key as NSString).utf8String, -1, nil)
+            applied = sqlite3_step(stmt) == SQLITE_ROW
+        }
+        sqlite3_finalize(stmt)
+
+        return applied
+    }
+
+    private func markMigrationApplied(_ key: String) {
+        let query = "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?);"
+        var stmt: OpaquePointer?
+
+        if sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, (key as NSString).utf8String, -1, nil)
+            sqlite3_bind_text(stmt, 2, (isoFormatter.string(from: Date()) as NSString).utf8String, -1, nil)
+            _ = sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
     }
 
     // MARK: - 種目テーブル
@@ -174,34 +239,62 @@ final class DatabaseManager {
         }
     }
 
-    private func migrateDefaultExercisesIfNeeded() {
+    /// 起動のたびに走る種目マスターの同期。
+    ///
+    /// 「不足している既定種目を補う」だけの非破壊処理に限定してある。
+    /// ユーザーが自分で追加した種目や、自分で削除した種目には触れない。
+    private func syncDefaultExercises() {
         guard db != nil else { return }
 
-        for name in legacyDefaultExerciseNames where !defaultExerciseNames.contains(name) {
-            deleteExerciseRow(named: name)
-        }
+        cleanupLegacyDefaultExercisesOnce()
+
+        // ユーザーが消した既定種目は復活させない（消したものが起動のたびに戻るのを防ぐ）
+        let deletedNames = fetchDeletedExerciseNames()
 
         for item in defaultExerciseCatalog {
-            for name in item.names {
-                removeDeletedExerciseMark(named: name)
+            for name in item.names where !deletedNames.contains(name) {
                 ensureExerciseExists(name: name, bodyPart: item.bodyPart)
             }
         }
     }
 
-    private func deleteExerciseRow(named name: String) {
-        let query = "DELETE FROM exercises WHERE name = ?;"
-        var stmt: OpaquePointer?
+    /// 既定種目から外した旧種目名の後片付けを、DBごとに一度だけ実行する。
+    ///
+    /// 以前はこの削除を起動のたびに無条件で走らせていたため、
+    /// 「プーリーロウ」のように旧既定種目だった名前をユーザーが自分で追加し直しても、
+    /// 次の起動で exercises テーブルから必ず消えてしまっていた。
+    /// 適用済みフラグで一度きりに限定し、さらに1件でも記録がある種目は残すことで、
+    /// ユーザーが実際に使っている種目を削除しないようにする。
+    private func cleanupLegacyDefaultExercisesOnce() {
+        guard !isMigrationApplied(MigrationKey.legacyDefaultExerciseCleanup) else { return }
 
-        if sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, (name as NSString).utf8String, -1, nil)
-            _ = sqlite3_step(stmt)
+        let currentDefaults = defaultExerciseNames
+
+        for name in legacyDefaultExerciseNames
+        where !currentDefaults.contains(name) && !hasWorkoutRecords(for: name) {
+            deleteExerciseRow(named: name)
         }
-        sqlite3_finalize(stmt)
+
+        markMigrationApplied(MigrationKey.legacyDefaultExerciseCleanup)
     }
 
-    private func removeDeletedExerciseMark(named name: String) {
-        let query = "DELETE FROM deleted_exercises WHERE name = ?;"
+    /// その種目名の筋トレ記録が1件でもあるか
+    private func hasWorkoutRecords(for exerciseName: String) -> Bool {
+        let query = "SELECT 1 FROM sets WHERE exercise = ? LIMIT 1;"
+        var stmt: OpaquePointer?
+        var exists = false
+
+        if sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, (exerciseName as NSString).utf8String, -1, nil)
+            exists = sqlite3_step(stmt) == SQLITE_ROW
+        }
+        sqlite3_finalize(stmt)
+
+        return exists
+    }
+
+    private func deleteExerciseRow(named name: String) {
+        let query = "DELETE FROM exercises WHERE name = ?;"
         var stmt: OpaquePointer?
 
         if sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK {
